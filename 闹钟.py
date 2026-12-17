@@ -2,25 +2,15 @@ import tkinter as tk
 from tkinter import messagebox
 from datetime import datetime, timedelta
 import winsound
-import sys
-import os
-
-try:
-    from pystray import Icon, MenuItem as Item, Menu
-    from PIL import Image, ImageDraw
-except ImportError:
-    messagebox.showerror("缺少依赖", "请执行：pip install pystray pillow")
-    sys.exit(1)
 
 
 class ReminderApp:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("调度提醒器")
-        self.root.geometry("480x420")
+        self.root.geometry("520x440")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close_main)
 
-        # 配置变量
         self.interval_min = tk.IntVar(value=30)
 
         self.first_h = tk.IntVar(value=6)
@@ -32,14 +22,13 @@ class ReminderApp:
         self.end_m = tk.IntVar(value=0)
 
         self.msg_text = tk.StringVar(value="【调度提醒】请核对运力排班！")
+        self.countdown_text = tk.StringVar(value="未启动提醒")
+        self.is_topmost = False
 
         self.running = False
         self.timer_id = None
         self.next_remind_time = None
-
-        # 托盘
-        self.tray_icon = None
-        self.in_tray = False
+        self.countdown_refresh_id = None
 
         # UI
         tk.Label(self.root, text="⏱ 提醒间隔（分钟）").pack(pady=3)
@@ -67,18 +56,22 @@ class ReminderApp:
         tk.Entry(frame_e, textvariable=self.end_m, width=6).grid(row=0, column=2)
 
         tk.Label(self.root, text="📢 提醒文字").pack(pady=3)
-        tk.Entry(self.root, textvariable=self.msg_text, width=50).pack()
+        tk.Entry(self.root, textvariable=self.msg_text, width=52).pack()
 
-        tk.Button(self.root, text="▶ 开始提醒", command=self.start_remind, width=16).pack(pady=6)
-        tk.Button(self.root, text="■ 停止提醒", command=self.stop_remind, width=16).pack(pady=2)
-        tk.Button(self.root, text="▼ 最小化到托盘", command=self.min_to_tray, width=16).pack(pady=6)
+        tk.Label(self.root, text="⏳ 距离下次提醒：", font=("微软雅黑",12)).pack(pady=(8,2))
+        tk.Label(self.root, textvariable=self.countdown_text, font=("微软雅黑",14,"bold"), fg="#0066bb").pack(pady=2)
+
+        frame_btn = tk.Frame(self.root)
+        frame_btn.pack(pady=6)
+        tk.Button(frame_btn, text="▶ 开始提醒", command=self.start_remind, width=13).grid(row=0,column=0,padx=3)
+        tk.Button(frame_btn, text="■ 停止提醒", command=self.stop_remind, width=13).grid(row=0,column=1,padx=3)
+        tk.Button(frame_btn, text="📌 切换置顶", command=self.toggle_topmost, width=13).grid(row=0,column=2,padx=3)
 
         self.root.mainloop()
 
     def time_to_dt(self, h, m):
         now = datetime.now()
-        t = datetime(now.year, now.month, now.day, h, m, 0)
-        return t
+        return datetime(now.year, now.month, now.day, h, m, 0)
 
     def is_in_range(self, dt: datetime):
         total = dt.hour * 60 + dt.minute
@@ -123,11 +116,25 @@ class ReminderApp:
             self.next_remind_time = first
         else:
             delta = timedelta(minutes=self.interval_min.get())
-            # 算出第一个在未来的点
             base = first
             while base <= now:
                 base += delta
             self.next_remind_time = base
+
+    def update_countdown(self):
+        if not self.running or self.next_remind_time is None:
+            self.countdown_text.set("未启动提醒")
+            return
+        now = datetime.now()
+        diff = self.next_remind_time - now
+        if diff.total_seconds() < 0:
+            self.countdown_text.set("即将提醒")
+        else:
+            h = diff.seconds // 3600
+            m = (diff.seconds % 3600) // 60
+            s = diff.seconds % 60
+            self.countdown_text.set(f"{h:02d}:{m:02d}:{s:02d}")
+        self.countdown_refresh_id = self.root.after(1000, self.update_countdown)
 
     def timer_check(self):
         if not self.running:
@@ -136,10 +143,7 @@ class ReminderApp:
         if self.next_remind_time <= now:
             if self.is_in_range(now):
                 self.root.after(0, self.show_popup)
-            # 下一个
             self.next_remind_time += timedelta(minutes=self.interval_min.get())
-
-        # 1 秒轮询一次，保证时间点准确
         self.timer_id = self.root.after(1000, self.timer_check)
 
     def start_remind(self):
@@ -148,6 +152,7 @@ class ReminderApp:
             return
         self.calc_next()
         self.running = True
+        self.update_countdown()
         self.timer_check()
         messagebox.showinfo(
             "启动成功",
@@ -159,51 +164,27 @@ class ReminderApp:
         if self.timer_id:
             self.root.after_cancel(self.timer_id)
             self.timer_id = None
+        if self.countdown_refresh_id:
+            self.root.after_cancel(self.countdown_refresh_id)
+            self.countdown_refresh_id = None
+        self.countdown_text.set("未启动提醒")
         messagebox.showinfo("已停止", "提醒任务关闭")
 
-    # 托盘部分
-    def create_tray_image(self):
-        img = Image.new("RGB", (64, 64), color=(10, 100, 180))
-        draw = ImageDraw.Draw(img)
-        draw.ellipse((8, 8, 56, 56), fill=(255, 255, 255))
-        return img
-
-    def show_window(self):
-        self.in_tray = False
-        self.root.deiconify()
-        if self.tray_icon:
-            self.tray_icon.stop()
-            self.tray_icon = None
+    def toggle_topmost(self):
+        self.is_topmost = not self.is_topmost
+        self.root.attributes("-topmost", self.is_topmost)
 
     def quit_app(self):
         self.running = False
         if self.timer_id:
             self.root.after_cancel(self.timer_id)
-        if self.tray_icon:
-            self.tray_icon.stop()
+        if self.countdown_refresh_id:
+            self.root.after_cancel(self.countdown_refresh_id)
         self.root.destroy()
 
-    def run_tray(self):
-        menu = Menu(
-            Item("打开主界面", lambda: self.show_window()),
-            Item("退出程序", lambda: self.quit_app())
-        )
-        self.tray_icon = Icon("Reminder", self.create_tray_image(), "调度提醒器", menu)
-        self.tray_icon.run_detached()
-
-    def min_to_tray(self):
-        self.in_tray = True
-        self.root.withdraw()
-        self.run_tray()
-
     def on_close_main(self):
-        ans = messagebox.askyesno(
-            "选择",
-            "是否最小化到托盘？\n【是】→ 托盘后台运行\n【否】→ 直接关闭程序"
-        )
+        ans = messagebox.askyesno("确认退出", "确定要关闭调度提醒器吗？")
         if ans:
-            self.min_to_tray()
-        else:
             self.quit_app()
 
 
